@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
@@ -658,7 +659,7 @@ func Mysql(name string, options ...map[string]any) Resource {
 
 func Redis(name string, options ...map[string]any) Resource {
 	return Database(name, "redis", mergeOpts(map[string]any{
-		"image":            "railwayapp/redis:8.2",
+		"image":            "redis:8.2",
 		"output":           "REDIS_URL",
 		"defaultMountPath": "/bitnami",
 	}, options...))
@@ -700,13 +701,22 @@ func Database(name, engine string, options ...map[string]any) Resource {
 	return Resource{node: node}
 }
 
+// Volume takes the volume config; a "backupSchedules" key (DAILY, WEEKLY, MONTHLY) goes on the node instead.
 func Volume(name string, config ...map[string]any) Resource {
-	return Resource{node: map[string]any{
+	cfg := firstMap(config)
+	node := map[string]any{
 		"address": "volume." + name,
 		"type":    "volume",
 		"name":    name,
-		"config":  firstMap(config),
-	}}
+	}
+	if schedules, ok := cfg["backupSchedules"]; ok {
+		delete(cfg, "backupSchedules")
+		if !isNil(schedules) {
+			node["backupSchedules"] = schedules
+		}
+	}
+	node["config"] = cfg
+	return Resource{node: node}
 }
 
 func Bucket(name string, config ...map[string]any) Resource {
@@ -977,8 +987,13 @@ func normalizeNetworking(config ServiceConfig) map[string]any {
 	if payload == nil {
 		payload = map[string]any{}
 	}
-	payload["customDomains"] = customDomains
-	payload["tcpProxies"] = tcpProxies
+	// Shorthands merge over the declared maps; declared nil entries (removals) are kept.
+	if customDomains != nil {
+		payload["customDomains"] = mergeMaps(stringKeyMap(payload["customDomains"]), customDomains)
+	}
+	if tcpProxies != nil {
+		payload["tcpProxies"] = mergeMaps(stringKeyMap(payload["tcpProxies"]), tcpProxies)
+	}
 	return prune(payload)
 }
 
@@ -1013,9 +1028,10 @@ func normalizeVolumeMounts(volumeMounts any) map[string]any {
 		node := graphOf(value)
 		if node != nil && node["type"] == "volume" {
 			attachments[node["name"].(string)] = prune(map[string]any{
-				"volume":       node["address"],
-				"mountPath":    key,
-				"volumeConfig": node["config"],
+				"volume":          node["address"],
+				"mountPath":       key,
+				"backupSchedules": node["backupSchedules"],
+				"volumeConfig":    node["config"],
 			})
 			continue
 		}
@@ -1104,12 +1120,39 @@ func prune(value map[string]any) map[string]any {
 	}
 	out := map[string]any{}
 	for k, v := range value {
-		if v != nil {
+		if !isNil(v) {
 			out[k] = v
 		}
 	}
 	if len(out) == 0 {
 		return nil
+	}
+	return out
+}
+
+// isNil also catches typed nils (a nil map in an `any`), which marshal to null.
+func isNil(value any) bool {
+	if value == nil {
+		return true
+	}
+	switch v := reflect.ValueOf(value); v.Kind() {
+	case reflect.Map, reflect.Slice, reflect.Pointer, reflect.Interface, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	}
+	return false
+}
+
+func stringKeyMap(value any) map[string]any {
+	if m := asMap(value); m != nil {
+		return m
+	}
+	v := reflect.ValueOf(value)
+	if !v.IsValid() || v.Kind() != reflect.Map || v.Type().Key().Kind() != reflect.String {
+		return nil
+	}
+	out := make(map[string]any, v.Len())
+	for iter := v.MapRange(); iter.Next(); {
+		out[iter.Key().String()] = iter.Value().Interface()
 	}
 	return out
 }
