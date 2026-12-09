@@ -2,6 +2,7 @@ package railway
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,6 +35,44 @@ func TestProjectGraph(t *testing.T) {
 	deploy, _ := node["deploy"].(map[string]any)
 	if build["buildCommand"] != "go build -o app ." || deploy["startCommand"] != "./app" {
 		t.Fatalf("commands: %v %v", build, deploy)
+	}
+}
+
+func TestProjectVariablesPolicy(t *testing.T) {
+	web := ServiceNamed("web", nil)
+	cases := []struct {
+		name    string
+		project Project
+		want    any
+	}{
+		{"unset", ProjectNamed("demo", []any{web}), nil},
+		{"empty config", ProjectNamed("demo", []any{web}, ProjectConfig{}), nil},
+		{"managed", ProjectNamed("demo", []any{web}, ProjectConfig{Variables: &VariablesPolicy{Managed: true}}), map[string]any{"managed": true}},
+		{"unmanaged", ProjectNamed("demo", []any{web}, ProjectConfig{Variables: &VariablesPolicy{}}), map[string]any{"managed": false}},
+		{"ignore", ProjectNamed("demo", []any{web}, ProjectConfig{Variables: &VariablesPolicy{Managed: true, Ignore: []string{"DOPPLER_*", "web/SECRET"}}}), map[string]any{"managed": true, "ignore": []string{"DOPPLER_*", "web/SECRET"}}},
+		{"pinned", ProjectPinned("demo", "00000000-0000-0000-0000-000000000000", []any{web}, ProjectConfig{Variables: &VariablesPolicy{Managed: false}}), map[string]any{"managed": false}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := tc.project.Graph()["variables"]
+			if tc.want == nil {
+				if ok {
+					t.Fatalf("variables should be absent: %v", got)
+				}
+				return
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("variables: %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+
+	out, err := json.Marshal(ProjectNamed("demo", nil, ProjectConfig{Variables: &VariablesPolicy{Managed: true, Ignore: []string{"A_*"}}}).Graph())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"variables":{"ignore":["A_*"],"managed":true}`) {
+		t.Fatalf("json: %s", out)
 	}
 }
 

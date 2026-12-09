@@ -41,6 +41,22 @@ require github.com/railwayapp/railway-go-sdk v0.6.0
 
 Config as Code migration: `railway config migrate --lang go`.
 
+## Variables policy
+
+`railway.ProjectNamed` and `railway.ProjectPinned` take an optional
+`railway.ProjectConfig`. Its `Variables` field says whether this file owns
+service variables: `Managed: true` (the default when omitted) makes the file
+the source of truth, `Managed: false` leaves variables alone (for secret
+managers like Doppler). `Ignore` lists variable names or patterns the file
+never touches (`DOPPLER_*`, or `web/SECRET` for one service).
+`railway config pull` writes this block for you.
+
+```go
+return railway.ProjectNamed("my-app", []any{db, web}, railway.ProjectConfig{
+  Variables: &railway.VariablesPolicy{Managed: true, Ignore: []string{"DOPPLER_*"}},
+})
+```
+
 ## Image auto updates
 
 Docker Hub and GHCR image sources can follow new image tags automatically.

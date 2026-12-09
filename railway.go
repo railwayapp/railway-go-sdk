@@ -79,15 +79,43 @@ type Project struct {
 	Name      string
 	ID        string
 	Resources []any
+	Variables *VariablesPolicy
 }
 
-func ProjectNamed(name string, resources []any) Project {
-	return Project{Name: name, Resources: flatten(resources)}
+// VariablesPolicy says whether this file owns service variables. Omitted means managed.
+type VariablesPolicy struct {
+	Managed bool
+	Ignore  []string
+}
+
+func (v VariablesPolicy) graph() map[string]any {
+	out := map[string]any{"managed": v.Managed}
+	if len(v.Ignore) > 0 {
+		out["ignore"] = append([]string(nil), v.Ignore...)
+	}
+	return out
+}
+
+type ProjectConfig struct {
+	Variables *VariablesPolicy
+}
+
+func ProjectNamed(name string, resources []any, config ...ProjectConfig) Project {
+	return withProjectConfig(Project{Name: name, Resources: flatten(resources)}, config)
 }
 
 // ProjectPinned names a project and pins its UUID. The name is only a label.
-func ProjectPinned(name, id string, resources []any) Project {
-	return Project{Name: name, ID: id, Resources: flatten(resources)}
+func ProjectPinned(name, id string, resources []any, config ...ProjectConfig) Project {
+	return withProjectConfig(Project{Name: name, ID: id, Resources: flatten(resources)}, config)
+}
+
+func withProjectConfig(p Project, config []ProjectConfig) Project {
+	for _, c := range config {
+		if c.Variables != nil {
+			p.Variables = c.Variables
+		}
+	}
+	return p
 }
 
 func (p Project) Graph() map[string]any {
@@ -101,6 +129,9 @@ func (p Project) Graph() map[string]any {
 	}
 	if p.ID != "" {
 		graph["id"] = p.ID
+	}
+	if p.Variables != nil {
+		graph["variables"] = p.Variables.graph()
 	}
 	return graph
 }
