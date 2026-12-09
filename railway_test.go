@@ -2,6 +2,7 @@ package railway
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -72,6 +73,118 @@ func TestGithubEnvAndGroup(t *testing.T) {
 	attachments := webNode["volumeAttachments"].(map[string]any)
 	if attachments["data"].(map[string]any)["volume"] != "volume.data" {
 		t.Fatalf("attachments: %v", attachments)
+	}
+}
+
+func TestRedisDefaults(t *testing.T) {
+	node := Redis("cache").Graph()
+	if node["image"] != "redis:8.2" || node["defaultMountPath"] != "/bitnami" || node["output"] != "REDIS_URL" {
+		t.Fatalf("redis: %v", node)
+	}
+	if source := node["source"].(map[string]any); source["image"] != "redis:8.2" {
+		t.Fatalf("source: %v", source)
+	}
+	if node := Redis("cache", map[string]any{"image": "redis:7"}).Graph(); node["image"] != "redis:7" {
+		t.Fatalf("override: %v", node["image"])
+	}
+}
+
+func TestNetworking(t *testing.T) {
+	marshal := func(config ServiceConfig) string {
+		t.Helper()
+		out, err := json.Marshal(ServiceNamed("web", config).Graph()["networking"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	cases := []struct {
+		name   string
+		config ServiceConfig
+		want   string
+	}{
+		{"empty config has no networking", ServiceConfig{}, `null`},
+		{"declared nil entries survive", ServiceConfig{"networking": map[string]any{
+			"customDomains": map[string]any{"old.example.com": nil},
+			"tcpProxies":    map[string]any{"5432": nil},
+		}}, `{"customDomains":{"old.example.com":null},"tcpProxies":{"5432":null}}`},
+		{"typed declared maps survive", ServiceConfig{"networking": map[string]any{
+			"customDomains": map[string]map[string]any{"old.example.com": nil},
+		}}, `{"customDomains":{"old.example.com":null}}`},
+		{"domains merge over declared", ServiceConfig{
+			"domains":    []any{"a.example.com", map[string]any{"domain": "b.example.com", "port": 3000}},
+			"networking": map[string]any{"customDomains": map[string]any{"old.example.com": nil, "a.example.com": map[string]any{"port": 1}}},
+		}, `{"customDomains":{"a.example.com":{"port":8080},"b.example.com":{"port":3000},"old.example.com":null}}`},
+		{"tcp merges over declared", ServiceConfig{
+			"tcp":        []any{6379},
+			"networking": map[string]any{"tcpProxies": map[string]any{"5432": nil}},
+		}, `{"tcpProxies":{"5432":null,"6379":{}}}`},
+		{"tcpProxies shorthand", ServiceConfig{"tcpProxies": []any{"5432"}}, `{"tcpProxies":{"5432":{}}}`},
+		{"other networking keys kept", ServiceConfig{
+			"domains":    []any{"a.example.com"},
+			"networking": map[string]any{"serviceDomains": map[string]any{"web.up.railway.app": map[string]any{"port": 8080}}},
+		}, `{"customDomains":{"a.example.com":{"port":8080}},"serviceDomains":{"web.up.railway.app":{"port":8080}}}`},
+		{"typed nil declared map dropped", ServiceConfig{"networking": map[string]any{
+			"customDomains": map[string]any(nil),
+		}}, `null`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := marshal(tc.config); got != tc.want {
+				t.Fatalf("networking: %s, want %s", got, tc.want)
+			}
+		})
+	}
+	if _, ok := ServiceNamed("web", nil).Graph()["networking"]; ok {
+		t.Fatal("networking should be absent")
+	}
+}
+
+func TestVolumeBackupSchedules(t *testing.T) {
+	attachment := func(volume Resource) map[string]any {
+		t.Helper()
+		node := ServiceNamed("web", ServiceConfig{"volumeMounts": map[string]any{"/data": volume}}).Graph()
+		return node["volumeAttachments"].(map[string]any)["data"].(map[string]any)
+	}
+
+	withBackups := Volume("data", map[string]any{"sizeMB": 1024, "backupSchedules": []string{"DAILY", "WEEKLY"}})
+	if got := withBackups.Graph()["backupSchedules"]; !reflect.DeepEqual(got, []string{"DAILY", "WEEKLY"}) {
+		t.Fatalf("volume node: %v", got)
+	}
+	got := attachment(withBackups)
+	if !reflect.DeepEqual(got["backupSchedules"], []string{"DAILY", "WEEKLY"}) {
+		t.Fatalf("attachment backupSchedules: %v", got)
+	}
+	if !reflect.DeepEqual(got["volumeConfig"], map[string]any{"sizeMB": 1024}) {
+		t.Fatalf("volumeConfig: %v", got["volumeConfig"])
+	}
+	out, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != `{"backupSchedules":["DAILY","WEEKLY"],"mountPath":"/data","volume":"volume.data","volumeConfig":{"sizeMB":1024}}` {
+		t.Fatalf("json: %s", out)
+	}
+
+	for name, volume := range map[string]Resource{
+		"unset":     Volume("data"),
+		"nil":       Volume("data", map[string]any{"backupSchedules": nil}),
+		"typed nil": Volume("data", map[string]any{"backupSchedules": []string(nil)}),
+	} {
+		if _, ok := volume.Graph()["backupSchedules"]; ok {
+			t.Fatalf("%s: volume node has backupSchedules", name)
+		}
+		if _, ok := attachment(volume)["backupSchedules"]; ok {
+			t.Fatalf("%s: attachment has backupSchedules", name)
+		}
+		if _, ok := volume.Graph()["config"].(map[string]any)["backupSchedules"]; ok {
+			t.Fatalf("%s: config has backupSchedules", name)
+		}
+	}
+
+	node := ServiceNamed("web", ServiceConfig{"volumeMounts": map[string]any{"/data": Volume("data")}}).Graph()
+	if _, ok := node["volumeMounts"]; ok {
+		t.Fatalf("volumeMounts should be absent: %v", node["volumeMounts"])
 	}
 }
 
