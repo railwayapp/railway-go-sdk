@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"testing"
 
@@ -84,5 +85,92 @@ func main() {
 	deploy, _ := hook["deploy"].(map[string]any)
 	if hook["kind"] != "function" || deploy["startCommand"] != railway.FunctionStartCommand("export {}") {
 		t.Fatalf("hook: %v", hook)
+	}
+}
+
+// Verbatim `railway config pull` output for Go, managed and unmanaged.
+var pulledGoFiles = map[string]string{
+	"managed": `package main
+
+import "github.com/railwayapp/railway-go-sdk"
+
+func Railway(ctx railway.Context) railway.Project {
+  ctx = railway.NewContext(ctx)
+  web := railway.ServiceNamed("web", railway.ServiceConfig{
+		"source": railway.Image("nginx"),
+		"env": map[string]any{"NODE_ENV": "production", "SECRET": railway.Preserve()},
+  })
+  return railway.ProjectNamed("demo", []any{web}, railway.ProjectConfig{
+    Variables: &railway.VariablesPolicy{Managed: true},
+  })
+}
+`,
+	"unmanaged": `package main
+
+import "github.com/railwayapp/railway-go-sdk"
+
+func Railway(ctx railway.Context) railway.Project {
+  ctx = railway.NewContext(ctx)
+  web := railway.ServiceNamed("web", railway.ServiceConfig{
+		"source": railway.Image("nginx"),
+  })
+  return railway.ProjectNamed("demo", []any{web}, railway.ProjectConfig{
+    Variables: &railway.VariablesPolicy{Managed: false},
+  })
+}
+`,
+}
+
+func TestPulledGoFileCompiles(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("caller")
+	}
+	moduleRoot, err := filepath.Abs(filepath.Dir(thisFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for mode, source := range pulledGoFiles {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			files := map[string]string{
+				"go.mod":     "module railway-config\n\ngo 1.22\n\nrequire github.com/railwayapp/railway-go-sdk v0.0.0\nreplace github.com/railwayapp/railway-go-sdk => " + moduleRoot + "\n",
+				"railway.go": source,
+				"railway_iac_eval_main.go": `package main
+import ("encoding/json"; "os"; railway "github.com/railwayapp/railway-go-sdk")
+func main() {
+  out, err := json.Marshal(map[string]any{"project": Railway(railway.Context{}).Graph()})
+  if err != nil { panic(err) }
+  os.Stdout.Write(out)
+}
+`,
+			}
+			for name, contents := range files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			vet := exec.Command("go", "vet", ".")
+			vet.Dir = dir
+			if out, err := vet.CombinedOutput(); err != nil {
+				t.Fatalf("go vet: %v\n%s", err, out)
+			}
+			run := exec.Command("go", "run", "railway.go", "railway_iac_eval_main.go")
+			run.Dir = dir
+			out, err := run.CombinedOutput()
+			if err != nil {
+				t.Fatalf("go run: %v\n%s", err, out)
+			}
+			var payload struct {
+				Project map[string]any `json:"project"`
+			}
+			if err := json.Unmarshal(out, &payload); err != nil {
+				t.Fatalf("json: %v\n%s", err, out)
+			}
+			want := map[string]any{"managed": mode == "managed"}
+			if !reflect.DeepEqual(payload.Project["variables"], want) {
+				t.Fatalf("variables: %#v", payload.Project["variables"])
+			}
+		})
 	}
 }
